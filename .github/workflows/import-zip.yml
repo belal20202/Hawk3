@@ -1,0 +1,42 @@
+
+name: Import Hawk v2.1
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GH_PAT }}
+
+      - name: Extract game files
+        run: |
+          unzip -q Hawk-main-v2_1.zip -d /tmp/hawk-import
+
+          rsync -a --delete \
+            --exclude='/.git/' \
+            --exclude='/.github/workflows/import-zip.yml' \
+            /tmp/hawk-import/Hawk-main/ ./
+
+          rm -f Hawk-main-v2_1.zip
+          rm -rf /tmp/hawk-import
+
+      - name: Commit game files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Upgrade Hawk v2.1"
+            git push origin HEAD:${GITHUB_REF_NAME}
+          fi
