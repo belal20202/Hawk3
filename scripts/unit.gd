@@ -1,0 +1,823 @@
+class_name Unit
+extends Node3D
+
+var kind := "u"
+var type := "inf"
+var cls := "inf"
+var team := 0            # رقم صاحب الوحدة (0 اللاعب، 1..3 جيوش الحاسوب)
+var g: Main
+var def: Dictionary
+var hp := 100.0
+var max_hp := 100.0
+var path: Array = []
+var goal := Vector2i(-1, -1)
+var tgt = null
+var cd := 0.0
+var amove := false
+var dest := Vector2i(-1, -1)
+var route: Array = []   # محطات لاحقة تُقصد بالترتيب بعد بلوغ الوجهة (للالتفاف من جهات مختلفة)
+var rp := 0.0
+var forced := false
+var sent := false
+var dead := false
+var is_air := false
+var is_truck := false
+var moving := false
+var alt := 0.0
+var ta := 0.0
+var anim := 0.0
+var selected := false
+var model: Node3D
+var turret: Node3D
+var rotor: Node3D
+var tail_rotor: Node3D
+var cargo: Node3D
+var legs: Array = []
+var knees: Array = []
+var walk_w := 0.0
+var last_xz := Vector2.ZERO
+var gun_t := 0.0
+var ring: MeshInstance3D
+var bar_bg: MeshInstance3D
+var bar_fg: MeshInstance3D
+# حالة شاحنة الذهب
+var state := "idle"
+var load_gold := 0.0
+var mine_id := -1
+var depot = null
+var work := 0.0
+var wait := 0.0
+var fail := 0
+var hit_cd := 0.0
+var fx_t := 0.0
+var smoke: CPUParticles3D
+var fire: CPUParticles3D
+# كشف التعثر
+var stuck_acc := 0.0
+var stuck_ref := Vector3.ZERO
+var stuck_cnt := 0
+var scan_t := 0.0
+var cr := 0.7    # نصف عرض الجسم للتصادم
+var hl := 0.0    # نصف طول محور الكبسولة
+var sep_v := Vector2.ZERO               # إزاحة تباعد متبقية (تمنع التداخل بسلاسة)
+var resume_cell := Vector2i(-1, -1)      # وجهة الطريق الأصلية بعد صدّ عدو مرّ قريباً
+var ui_made := false
+var mscale := 1.0   # تكبير مجسّم الوحدة ليظهر بوضوح فوق المدينة
+static var _disc_mats := {}
+var hurt_t := 0.0
+
+
+func setup(main: Main, t: String, tm: int, pos: Vector3) -> void:
+	g = main
+	type = t
+	team = tm
+	def = Data.UNITS[t]
+	cls = str(def["cls"])
+	var a: Dictionary = Data.ARMIES[g.army_of[tm]]
+	var hm := 1.0
+	if g.hostile(tm, 0):
+		hm = float(Data.DIFF[g.diff]["hp"])
+	max_hp = float(def["hp"]) * float(a.get("hp", 1.0)) * hm
+	hp = max_hp
+	is_air = bool(def["air"])
+	is_truck = t == "truck" or t == "gtruck"
+	alt = 0.0
+	if t == "drone":
+		alt = 6.0
+	elif t == "heli":
+		alt = 7.0
+	elif t == "jet":
+		alt = 10.0
+	elif t == "bomber":
+		alt = 12.0
+	elif t == "falcon":
+		alt = 11.0
+	position = pos + Vector3(0, alt, 0)
+	stuck_ref = position
+	var c := Vector3(Data.MAP * Data.CELL * 0.5, 0, Data.MAP * Data.CELL * 0.5)
+	rotation.y = atan2(c.x - pos.x, c.z - pos.z)
+	model = _make_model(t, a["color"])
+	# مجسّمات أكبر وأوضح: الجندي أكبر قليلاً، والآليات والطائرات أكبر بنسبة أقل
+	mscale = 1.55 if cls == "inf" else (1.35 if is_air else 1.28)
+	model.scale = Vector3.ONE * mscale
+	add_child(model)
+	_measure()
+	set_shadows(GameSettings.preset() == 2)
+	_add_marker(a["color"])
+	turret = model.get_node_or_null("Turret")
+	rotor = model.get_node_or_null("Rotor")
+	tail_rotor = model.get_node_or_null("TailRotor")
+	cargo = model.get_node_or_null("Cargo")
+	if cargo != null:
+		cargo.visible = false
+	for nm in ["LegL", "LegR"]:
+		var l := model.get_node_or_null(nm)
+		if l != null:
+			legs.append(l)
+	for l in legs:
+		var k: Node3D = l.get_node_or_null("KneeL" if str(l.name) == "LegL" else "KneeR")
+		if k != null:
+			knees.append(k)
+	anim = randf() * TAU
+	last_xz = Vector2(position.x, position.z)
+	scan_t = randf() * 0.3
+
+
+func set_shadows(on: bool) -> void:
+	if model != null:
+		Models.set_shadows(model, on)
+
+
+# نموذج الوحدة. نماذج الرشّاش والكوماندوز تُحمَّل ديناميكياً كي لا يمنع أي خطأ فيها تحميل سكربت الوحدة كله
+func _make_model(t: String, col: Color) -> Node3D:
+	if t == "mg" or t == "cmd":
+		var mx = load("res://scripts/models_ex.gd")
+		if mx != null:
+			var m = mx.unit_model(t, col)
+			if m is Node3D:
+				return m
+		push_error("تعذّر بناء نموذج " + t + ": استُخدم نموذج المشاة")
+		return Models.unit_model("inf", col)
+	return Models.unit_model(t, col)
+
+
+static func _disc_mat(col: Color) -> StandardMaterial3D:
+	var k: String = col.to_html(false)
+	if not _disc_mats.has(k):
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.albedo_color = Color(col.r, col.g, col.b, 0.72)
+		_disc_mats[k] = m
+	return _disc_mats[k]
+
+
+# إطار داكن رفيع حول القرص الملوّن: يُبرز أي لون جيش فوق أي أرض (رمل أو ثلج أو أسفلت أو طين)
+static func _rim_mat() -> StandardMaterial3D:
+	if not _disc_mats.has("_rim"):
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.albedo_color = Color(0.02, 0.04, 0.1, 0.62)
+		_disc_mats["_rim"] = m
+	return _disc_mats["_rim"]
+
+
+# قرص بلون الجيش تحت كل وحدة: يُظهر مكانها وانتماءها بوضوح فوق الشوارع والمباني
+func _add_marker(col: Color) -> void:
+	var r: float = float(def["radius"]) * 1.1 + 0.35
+	var rim := MeshInstance3D.new()
+	var rm2 := CylinderMesh.new()
+	rm2.top_radius = r + 0.2
+	rm2.bottom_radius = r + 0.2
+	rm2.height = 0.04
+	rm2.radial_segments = 18
+	rm2.rings = 1
+	rim.mesh = rm2
+	rim.material_override = _rim_mat()
+	rim.position = Vector3(0, 0.125 - alt, 0)
+	rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(rim)
+	var disc := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = r
+	cm.bottom_radius = r
+	cm.height = 0.05
+	cm.radial_segments = 18
+	cm.rings = 1
+	disc.mesh = cm
+	disc.material_override = _disc_mat(col)
+	disc.position = Vector3(0, 0.14 - alt, 0)
+	disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(disc)
+
+
+func _ensure_ui() -> void:
+	if ui_made:
+		return
+	ui_made = true
+	_make_ui()
+
+
+func _make_ui() -> void:
+	var r: float = float(def["radius"])
+	ring = MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = r + 0.25
+	tm.outer_radius = r + 0.45
+	ring.mesh = tm
+	var rm := StandardMaterial3D.new()
+	rm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rm.albedo_color = Color(0.4, 1.0, 0.55)
+	ring.material_override = rm
+	ring.position.y = 0.12 - alt
+	ring.visible = false
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(ring)
+	bar_bg = _bar(Color(0, 0, 0, 0.7), 0)
+	bar_fg = _bar(Color(0.37, 0.83, 0.42), 1)
+	bar_bg.visible = false
+	bar_fg.visible = false
+
+
+func _bar(col: Color, prio: int) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	var q := QuadMesh.new()
+	q.size = Vector2(1.7, 0.2) if prio == 0 else Vector2(1.6, 0.14)
+	mi.mesh = q
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
+	m.albedo_color = col
+	m.no_depth_test = true
+	m.render_priority = prio
+	if col.a < 1.0:
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mi.material_override = m
+	mi.position = Vector3(0, (2.6 if not is_air else 1.9) * mscale, 0)
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(mi)
+	return mi
+
+
+func set_selected(s: bool) -> void:
+	selected = s
+	if s:
+		_ensure_ui()
+	if ring != null:
+		ring.visible = s
+
+
+func center() -> Vector3:
+	return position
+
+
+func radius_w() -> float:
+	return 0.0
+
+
+# أبعاد التصادم من المجسّم الحقيقي (دون البرج والمروحة)
+func _measure() -> void:
+	if cls == "inf":
+		cr = 0.75
+		return
+	var ext: Vector2 = _extent(model, model.transform)
+	if is_air:
+		cr = clampf(maxf(ext.x, ext.y) * 0.75, 1.5, 4.5)
+	else:
+		cr = clampf(ext.x, 1.0, 2.4)
+		hl = clampf(ext.y - cr, 0.0, 3.0)
+
+
+func _extent(nd: Node, xf: Transform3D) -> Vector2:
+	var e := Vector2.ZERO
+	if nd is MeshInstance3D and nd.mesh != null:
+		var bb: AABB = xf * (nd as MeshInstance3D).get_aabb()
+		e = Vector2(maxf(-bb.position.x, bb.end.x), maxf(-bb.position.z, bb.end.z))
+	for ch in nd.get_children():
+		if ch is Node3D and not (str(ch.name) in ["Turret", "Rotor", "TailRotor"]):
+			var s: Vector2 = _extent(ch, xf * (ch as Node3D).transform)
+			e = Vector2(maxf(e.x, s.x), maxf(e.y, s.y))
+	return e
+
+
+# نصف قطر جسم الوحدة الفعلي (يطابق حجم المجسّم المكبَّر)
+func body_r() -> float:
+	return cr + hl * 0.5
+
+
+func goto_cell(c: Vector2i) -> void:
+	goal = c
+	path = g.find_path_for(self, c)
+
+
+func take_damage(dm: float, _from_team: int) -> void:
+	if dead:
+		return
+	hp -= dm
+	hurt_t = 6.0
+	if hit_cd <= 0.0 and (g.friendly(team) or g.is_vis(position)):
+		hit_cd = 0.12
+		g.impact(position + Vector3(0, 1.0, 0), cls != "inf")
+		Sfx.play_at("hit" if cls == "inf" else "hit_metal", position)
+	if hp <= 0.0:
+		die()
+
+
+func _damage_fx() -> void:
+	if cls == "inf":
+		return
+	var f: float = hp / max_hp
+	if f < 0.45 and smoke == null:
+		smoke = g.make_smoke(Vector3(0.3, 0.1, 0.3), 8)
+		smoke.position = Vector3(0, 1.3, -0.6)
+		add_child(smoke)
+	if smoke != null:
+		smoke.emitting = f < 0.45
+	if f < 0.22 and fire == null:
+		fire = g.make_fire(Vector3(0.3, 0.1, 0.3), 8)
+		fire.position = Vector3(0, 1.2, -0.4)
+		add_child(fire)
+	if fire != null:
+		fire.emitting = f < 0.22
+
+
+func die() -> void:
+	dead = true
+	g.remove_entity(self)
+	if ui_made:
+		ring.visible = false
+		bar_bg.visible = false
+		bar_fg.visible = false
+	var tw := create_tween()
+	if cls == "inf":
+		g.impact(position + Vector3(0, 0.8, 0), false)
+		if g.friendly(team) or visible:
+			Sfx.play_at("hit", position)
+		tw.tween_property(model, "rotation:x", -PI / 2.0, 0.35)
+		tw.tween_interval(2.5)
+		tw.tween_property(model, "position:y", -0.8, 1.0)
+		tw.tween_callback(queue_free)
+		return
+	if is_air:
+		var ground: float = g.terrain.height_at(position.x, position.z) + 0.6
+		_damage_fx_force()
+		tw.tween_property(self, "position:y", ground, 0.8).set_ease(Tween.EASE_IN)
+		tw.parallel().tween_property(model, "rotation:z", 2.4, 0.8)
+		tw.tween_callback(_crash)
+		tw.tween_interval(4.0)
+		tw.tween_callback(queue_free)
+		return
+	g.explosion(position + Vector3(0, 0.8, 0), false)
+	if g.friendly(team) or visible:
+		Sfx.play_at("boom_small", position)
+	Models.darken(model, 0.65)
+	_damage_fx_force()
+	tw.tween_interval(5.0)
+	tw.tween_callback(queue_free)
+
+
+func _damage_fx_force() -> void:
+	if smoke == null:
+		smoke = g.make_smoke(Vector3(0.3, 0.1, 0.3), 10)
+		smoke.position = Vector3(0, 1.3, -0.6)
+		add_child(smoke)
+	smoke.emitting = true
+	if fire == null:
+		fire = g.make_fire(Vector3(0.3, 0.1, 0.3), 8)
+		fire.position = Vector3(0, 1.2, -0.4)
+		add_child(fire)
+	fire.emitting = true
+
+
+func _crash() -> void:
+	g.explosion(position, false)
+	if g.friendly(team) or visible:
+		Sfx.play_at("boom_small", position)
+	Models.darken(model, 0.65)
+
+
+func _process(delta: float) -> void:
+	if dead or not g.running:
+		return
+	cd -= delta
+	hit_cd -= delta
+	hurt_t -= delta
+	moving = false
+	if is_truck:
+		_truck_logic(delta)
+		if float(def["dmg"]) > 0.0:
+			_truck_gun(delta)
+	else:
+		_logic(delta)
+	var gy: float = g.terrain.height_at(position.x, position.z)
+	position.y = lerpf(position.y, gy + alt, clampf(delta * 5.0, 0.0, 1.0))
+	# وحدة بعيدة عن الكاميرا لا تُرى: نتوقف عن تحريك مفاصلها وتأثيراتها (توفير معالجة)
+	if position.distance_squared_to(g.cam_pos) > 8100.0:
+		return
+	if rotor != null:
+		rotor.rotation.y += delta * 32.0
+	if tail_rotor != null:
+		tail_rotor.rotation.x += delta * 40.0
+	if turret != null:
+		var want: float = (ta if tgt != null else rotation.y) - rotation.y
+		turret.rotation.y = lerp_angle(turret.rotation.y, want, clampf(delta * 8.0, 0.0, 1.0))
+	if legs.size() == 2:
+		_animate_walk(delta)
+	if cargo != null:
+		cargo.visible = load_gold > 0.0
+	fx_t -= delta
+	if fx_t <= 0.0:
+		fx_t = 0.5
+		_damage_fx()
+	var show_bar: bool = hp < max_hp or selected
+	if show_bar:
+		_ensure_ui()
+	if ui_made:
+		bar_bg.visible = show_bar
+		bar_fg.visible = show_bar
+	if show_bar:
+		var f: float = clampf(hp / max_hp, 0.0, 1.0)
+		bar_fg.scale.x = maxf(f, 0.01)
+		(bar_fg.material_override as StandardMaterial3D).albedo_color = Color(0.37, 0.83, 0.42) if f > 0.5 else (Color(0.9, 0.75, 0.25) if f > 0.25 else Color(0.88, 0.3, 0.24))
+
+
+# مشية واقعية: الخطوة مرتبطة بالمسافة المقطوعة (بلا انزلاق)، مع ثني الركبة وارتفاع الجسم وميلانه
+func _animate_walk(delta: float) -> void:
+	var now := Vector2(position.x, position.z)
+	var step: float = minf(now.distance_to(last_xz), 8.0 * delta)
+	last_xz = now
+	walk_w = move_toward(walk_w, 1.0 if moving else 0.0, delta * 5.0)
+	if moving:
+		anim += step * TAU / 2.7
+	for i in 2:
+		var p: float = anim + PI * i
+		legs[i].rotation.x = sin(p) * 0.6 * walk_w
+		if knees.size() == 2:
+			knees[i].rotation.x = (0.08 + maxf(0.0, -cos(p)) * 1.0) * walk_w
+	var breath: float = sin(Time.get_ticks_msec() * 0.002 + anim) * 0.008
+	model.position.y = lerpf(breath, absf(cos(anim)) * 0.09, walk_w)
+	model.rotation.x = 0.12 * walk_w
+	model.rotation.z = sin(anim) * 0.045 * walk_w
+
+
+func _face(a: float, delta: float) -> void:
+	rotation.y = lerp_angle(rotation.y, a, clampf(delta * 10.0, 0.0, 1.0))
+
+
+func _unstick() -> void:
+	stuck_acc = 0.0
+	stuck_cnt += 1
+	var a0: float = randf() * TAU
+	for k in range(8):
+		var a: float = a0 + k * TAU / 8.0
+		var nx: float = position.x + cos(a) * 2.4
+		var nz: float = position.z + sin(a) * 2.4
+		# لا قفز فوق سور أو بوابة: النقطة الوسطى يجب أن تكون سالكة أيضاً
+		if not g.spot_taken(self, nx, nz) and not g.blocked_for(self, nx, nz) and not g.blocked_for(self, position.x + cos(a) * 1.2, position.z + sin(a) * 1.2):
+			position.x = nx
+			position.z = nz
+			break
+	stuck_ref = position
+	if goal.x >= 0:
+		var gc := goal
+		if stuck_cnt >= 2:
+			gc = goal + Vector2i(randi_range(-3, 3), randi_range(-3, 3))
+		path = g.find_path_for(self, gc)
+
+
+func _move_along(delta: float) -> void:
+	if path.is_empty():
+		return
+	if not is_air:
+		stuck_acc += delta
+		if position.distance_to(stuck_ref) > 0.5:
+			stuck_ref = position
+			stuck_acc = 0.0
+			stuck_cnt = 0
+		elif stuck_acc > 1.3:
+			_unstick()
+			if path.is_empty():
+				return
+	var w: Vector3 = path[0]
+	var d := Vector2(w.x - position.x, w.z - position.z)
+	var dist: float = d.length()
+	# مكان الوصول مشغول بوحدة واقفة: نتوقف بجانبها بدل الدخول فيها
+	if path.size() == 1 and dist < body_r() * 2.5 and g.spot_taken(self, w.x, w.z):
+		path.clear()
+		if amove:
+			if route.is_empty():
+				amove = false
+				dest = Vector2i(-1, -1)
+			else:
+				dest = route.pop_front()
+		return
+	if path.size() > 1 and dist < body_r() * 1.5 and g.spot_taken(self, w.x, w.z):
+		path.pop_front()
+		return
+	var st: float = float(def["speed"]) * Data.CELL * delta
+	if not is_air:
+		st *= g.storm_mul   # العاصفة الرملية (مود الفوضى) تبطئ الآليات والجنود
+	moving = true
+	if dist > 0.02:
+		_face(atan2(d.x, d.y), delta)
+	if dist <= st:
+		position.x = w.x
+		position.z = w.z
+		path.pop_front()
+		return
+	var nx: float = position.x + d.x / dist * st
+	var nz: float = position.z + d.y / dist * st
+	if is_air or g.blocked_for(self, position.x, position.z) or not g.blocked_for(self, nx, nz):
+		position.x = nx
+		position.z = nz
+	elif not g.blocked_for(self, nx, position.z):
+		position.x = nx
+	elif not g.blocked_for(self, position.x, nz):
+		position.z = nz
+	else:
+		moving = false
+
+
+# ---------- شاحنة الذهب: منجم ← مقر تجميع الذهب ----------
+func _mine_slot(m: Dictionary) -> Vector2i:
+	var mp: Vector2 = m["pos"]
+	var ang: float = float(get_instance_id() % 997) * 0.37
+	var p: Vector2 = mp + Vector2(cos(ang), sin(ang)) * 5.2
+	return Vector2i(clampi(int(p.x / Data.CELL), 0, Data.MAP - 1), clampi(int(p.y / Data.CELL), 0, Data.MAP - 1))
+
+
+func _depot_slot(dp) -> Vector2i:
+	var ang: float = float(get_instance_id() % 997) * 0.53
+	var rr: float = dp.radius_w() + 3.6
+	var p := Vector2(dp.position.x, dp.position.z) + Vector2(cos(ang), sin(ang)) * rr
+	return Vector2i(clampi(int(p.x / Data.CELL), 0, Data.MAP - 1), clampi(int(p.y / Data.CELL), 0, Data.MAP - 1))
+
+
+func _go_depot() -> void:
+	depot = g.nearest_depot(self)
+	if depot == null:
+		state = "idle"
+		wait = 2.0
+		return
+	goto_cell(_depot_slot(depot))
+	state = "to_depot"
+	fail = 0
+
+
+func _truck_logic(delta: float) -> void:
+	match state:
+		"manual":
+			# أمر من اللاعب: تذهب حيث أمرها ثم تعود للعمل بعد ثوانٍ
+			if path.is_empty():
+				wait -= delta
+				if wait <= 0.0:
+					state = "idle"
+			else:
+				_move_along(delta)
+		"idle":
+			wait -= delta
+			if wait > 0.0:
+				return
+			wait = 1.0
+			if load_gold > 0.0:
+				_go_depot()
+				return
+			var m: Variant = g.pick_mine_for(self)
+			if m != null:
+				mine_id = m["id"]
+				goto_cell(_mine_slot(m))
+				state = "to_mine"
+				fail = 0
+		"to_mine":
+			var m2: Variant = g.mine_by_id(mine_id)
+			if m2 == null or float(m2["amount"]) <= 0.0:
+				state = "idle"
+				return
+			if path.is_empty():
+				var dm: float = Vector2(position.x, position.z).distance_to(m2["pos"])
+				if dm < Data.CELL * 5.5:
+					state = "gather"
+					work = 0.0
+				else:
+					fail += 1
+					if fail > 3:
+						state = "idle"
+						fail = 0
+					else:
+						goto_cell(_mine_slot(m2))
+			else:
+				_move_along(delta)
+		"gather":
+			work += delta
+			var m3: Variant = g.mine_by_id(mine_id)
+			if m3 == null or float(m3["amount"]) <= 0.0:
+				state = "idle"
+				return
+			if work >= 3.0:
+				var take: float = minf(Data.TRUCK_LOAD * float(def.get("load", 1.0)), float(m3["amount"]))
+				g.take_from_mine(m3, take)
+				load_gold = take
+				_go_depot()
+		"to_depot":
+			if depot == null or not is_instance_valid(depot) or depot.dead:
+				_go_depot()
+				return
+			if path.is_empty():
+				var dd: float = Vector2(position.x, position.z).distance_to(Vector2(depot.position.x, depot.position.z))
+				if dd < depot.radius_w() + Data.CELL * 5.0:
+					g.deliver(team, load_gold)
+					load_gold = 0.0
+					state = "idle"
+					wait = 0.2
+				else:
+					fail += 1
+					if fail > 3:
+						state = "idle"
+						fail = 0
+					else:
+						goto_cell(_depot_slot(depot))
+			else:
+				_move_along(delta)
+
+
+# أمر اللاعب للشاحنة: الضغط على منجم يجمع منه، وغيره تحرك حر
+func truck_order(c: Vector2i) -> void:
+	var p: Vector2 = Vector2(c.x + 0.5, c.y + 0.5) * Data.CELL
+	for m in g.mines:
+		if float(m["amount"]) > 0.0 and p.distance_to(m["pos"]) < Data.CELL * 5.0 and load_gold <= 0.0:
+			mine_id = m["id"]
+			fail = 0
+			state = "to_mine"
+			goto_cell(_mine_slot(m))
+			return
+	state = "manual"
+	wait = 5.0
+	goto_cell(c)
+
+
+# الشاحنة المسلحة تدافع عن نفسها وهي ماشية أو واقفة
+func _truck_gun(delta: float) -> void:
+	if tgt != null and (not is_instance_valid(tgt) or tgt.dead):
+		tgt = null
+	gun_t -= delta
+	var r: float = float(def["range"]) * Data.CELL
+	if gun_t <= 0.0:
+		gun_t = 0.3
+		tgt = g.nearest_enemy(position, team, r, true)
+	if tgt == null:
+		return
+	var tp: Vector3 = tgt.center()
+	ta = atan2(tp.x - position.x, tp.z - position.z)
+	if cd <= 0.0 and Vector2(tp.x - position.x, tp.z - position.z).length() - float(tgt.radius_w()) <= r:
+		cd = float(def["cd"])
+		_fire(tgt)
+
+
+# ---------- وحدات القتال ----------
+func _logic(delta: float) -> void:
+	var rng_w: float = float(def["range"]) * Data.CELL
+	var noair: bool = bool(def["noair"])
+	if tgt != null and (not is_instance_valid(tgt) or tgt.dead):
+		tgt = null
+		forced = false
+	if tgt != null and noair and tgt.kind == "u" and tgt.is_air:
+		tgt = null
+		forced = false
+	var reach: float = 9.0
+	if type == "bomber":
+		reach = 22.0
+	elif is_air:
+		reach = 16.0
+	if tgt == null and type == "bomber" and team == 0 and not amove and path.is_empty():
+		_scramble(delta)
+	if tgt == null and (amove or path.is_empty()):
+		scan_t -= delta
+		if scan_t <= 0.0:
+			scan_t = 0.3 + randf() * 0.15
+			# نطاق الاكتشاف: الطائرات أبعد، ومن تعرّض لإصابة حديثاً (مدفعية/قناص) يرد من مسافة أبعد
+			var bonus: float = 12.0 if type == "bomber" else (5.0 if is_air else 0.0)
+			if hurt_t > 0.0:
+				bonus += 6.0
+			var r: float = (float(def["range"]) + (2.5 if amove else 3.0) + bonus) * Data.CELL
+			var e: Variant = g.nearest_enemy(position, team, r, not noair, type == "aa" or type == "jet" or type == "falcon")
+			if e != null:
+				tgt = e
+				path = []
+	elif tgt == null:
+		# وحدة تتحرك بأمر عادي: إن مرّ عدو قريب منها تهاجمه تلقائياً ثم تكمل طريقها
+		scan_t -= delta
+		if scan_t <= 0.0:
+			scan_t = 0.35 + randf() * 0.15
+			var rn: float = (float(def["range"]) + 1.5) * Data.CELL
+			var en: Variant = g.nearest_enemy(position, team, rn, not noair, type == "aa" or type == "jet" or type == "falcon", true)
+			if en != null:
+				resume_cell = goal
+				tgt = en
+				path = []
+	if tgt != null:
+		var tp: Vector3 = tgt.center()
+		var dv := Vector2(tp.x - position.x, tp.z - position.z)
+		var dist: float = dv.length() - float(tgt.radius_w())
+		ta = atan2(dv.x, dv.y)
+		if dist > rng_w:
+			if dist > (float(def["range"]) + reach) * Data.CELL and not forced:
+				tgt = null
+			else:
+				rp -= delta
+				if path.is_empty() or rp <= 0.0:
+					rp = 0.8
+					goto_cell(g.world_to_cell(tp))
+				_move_along(delta)
+		else:
+			path = []
+			_face(ta, delta)
+			if cd <= 0.0:
+				_fire(tgt)
+				cd = float(def["cd"])
+	elif not path.is_empty():
+		_move_along(delta)
+	elif resume_cell.x >= 0:
+		var rc: Vector2i = resume_cell
+		resume_cell = Vector2i(-1, -1)
+		if not amove:
+			goto_cell(rc)
+	elif amove and dest.x >= 0:
+		var dc: Vector3 = g.cell_center(dest)
+		if Vector2(dc.x - position.x, dc.z - position.z).length() > Data.CELL * 1.5:
+			goto_cell(dest)
+		elif not route.is_empty():
+			dest = route.pop_front()
+			goto_cell(dest)
+		else:
+			amove = false
+			dest = Vector2i(-1, -1)
+
+
+# قاذفة اللاعب تهبّ للدفاع تلقائياً عندما يتعرض مبنى لي أو لحليفي للهجوم
+func _scramble(delta: float) -> void:
+	wait -= delta
+	if wait > 0.0:
+		return
+	wait = 1.0
+	var th: Variant = Threats.latest(g, team)
+	if th == null:
+		return
+	var e: Variant = g.nearest_enemy(th["pos"], team, 30.0 * Data.CELL, false)
+	if e != null:
+		tgt = e
+		forced = true
+		path = []
+
+
+func _fire(target) -> void:
+	var a: Dictionary = Data.ARMIES[g.army_of[team]]
+	var cls_t: String = "bld" if target.kind == "b" else str(target.def["cls"])
+	var vsd: Dictionary = def["vs"]
+	var mult: float = float(vsd.get(cls_t, 1.0))
+	if mult <= 0.0:
+		tgt = null
+		return
+	var dm: float = float(def["dmg"]) * float(a.get("dmg", 1.0)) * mult
+	if g.hostile(team, 0):
+		dm *= float(Data.DIFF[g.diff]["dmg"])
+	var big: bool = cls == "veh" or type == "bomber"
+	var muzzle := position + Vector3(0, 1.0, 0) + Vector3(sin(ta), 0, cos(ta)) * 1.6
+	var tp: Vector3 = target.center() + Vector3(randf_range(-0.4, 0.4), 1.0, randf_range(-0.4, 0.4))
+	g.spawn_tracer(muzzle, tp, big)
+	var vis_ok: bool = g.friendly(team) or g.is_vis(position)
+	if vis_ok:
+		g.muzzle_flash(muzzle, big)
+	target.take_damage(dm, team)
+	if type == "bomber":
+		_bomb_splash(target, dm)
+	if vis_ok:
+		Sfx.play_at(_fire_sound(), position)
+
+
+# صوت الإطلاق حسب نوع السلاح
+func _fire_sound() -> String:
+	match type:
+		"mg", "gtruck":
+			return "mg"
+		"cmd":
+			return "smg"
+		"sniper":
+			return "sniper"
+		"rpg":
+			return "rocket"
+		"lt":
+			return "cannon_light"
+		"tank":
+			return "cannon"
+		"heavy":
+			return "cannon_heavy"
+		"art":
+			return "artillery"
+		"aa":
+			return "aa"
+		"heli", "drone":
+			return "heli_gun"
+		"jet", "falcon":
+			return "jet_gun"
+		"bomber":
+			return "bomb"
+	return "shot"
+
+
+# انفجار القنبلة يصيب ما حول الهدف (بنصف الضرر) فتفيد القاذفة ضد الأرتال والمباني المتجمعة
+func _bomb_splash(target, dm: float) -> void:
+	var c: Vector3 = target.center()
+	var rr: float = 6.0
+	for u in g.units.duplicate():
+		if u == target or u.dead or u.is_air or not g.hostile(u.team, team):
+			continue
+		if Vector2(u.position.x - c.x, u.position.z - c.z).length() <= rr:
+			u.take_damage(dm * 0.5, team)
+	for b in g.blds.duplicate():
+		if b == target or b.dead or not g.hostile(b.team, team):
+			continue
+		if Vector2(b.position.x - c.x, b.position.z - c.z).length() - b.radius_w() <= rr:
+			b.take_damage(dm * 0.5, team)
+	if g.friendly(team) or g.is_vis(c):
+		g.explosion(c + Vector3(0, 0.6, 0), false)
